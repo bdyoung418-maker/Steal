@@ -4,11 +4,27 @@ import {
   Scripts,
   createRootRoute,
 } from "@tanstack/react-router";
+import { createServerFn } from "@tanstack/react-start";
 import type { ReactNode } from "react";
 
 import appCss from "~/styles/app.css?url";
 
+// ── Server functions ──────────────────────────────────────────────────────────
+
+const incrementPageViewFn = createServerFn({ method: "POST" }).handler(
+  async () => {
+    const { incrementPageViews } = await import("../lib/counters");
+    return incrementPageViews();
+  }
+);
+
+// ── Route ─────────────────────────────────────────────────────────────────────
+
 export const Route = createRootRoute({
+  loader: async () => {
+    const counters = await incrementPageViewFn();
+    return { counters };
+  },
   head: () => ({
     meta: [
       { charSet: "utf-8" },

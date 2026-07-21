@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { getCookie, setCookie } from "@tanstack/react-start/server";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -11,6 +11,11 @@ const PRO_COOKIE = "stb_pro";
 const PAYMENT_LINK = "https://buy.stripe.com/9B6dR99Bv8b0dhu1vW8bS00";
 
 // ── Types ──────────────────────────────────────────────────────────────────
+
+interface Counters {
+  pageViews: number;
+  searches: number;
+}
 
 interface BusinessGap {
   businessType: string;
@@ -28,16 +33,23 @@ interface SearchResults {
 interface LimitReachedResponse {
   limit_reached: true;
   lookupCount: number;
+  counters: Counters;
 }
 
 interface SuccessResponse extends SearchResults {
   limit_reached: false;
   lookupCount: number;
+  counters: Counters;
 }
 
 type SearchResponse = SuccessResponse | LimitReachedResponse;
 
-// ── Server function ────────────────────────────────────────────────────────
+// ── Server functions ───────────────────────────────────────────────────────
+
+const getCountersFn = createServerFn({ method: "GET" }).handler(async () => {
+  const { readCounters } = await import("../lib/counters");
+  return readCounters();
+});
 
 const searchBusinessGaps = createServerFn({ method: "POST" }).handler(
   async ({ data }: { data: { city: string } }) => {
@@ -52,10 +64,15 @@ const searchBusinessGaps = createServerFn({ method: "POST" }).handler(
     let lookupCount = rawLookups ? parseInt(rawLookups, 10) : 0;
     if (Number.isNaN(lookupCount) || lookupCount < 0) lookupCount = 0;
 
+    // Increment search counter (every search attempt counts)
+    const { incrementSearches } = await import("../lib/counters");
+    const counters = incrementSearches();
+
     if (!isPro && lookupCount >= FREE_LOOKUP_LIMIT) {
       return {
         limit_reached: true as const,
         lookupCount,
+        counters,
       };
     }
 
@@ -91,6 +108,7 @@ const searchBusinessGaps = createServerFn({ method: "POST" }).handler(
       limit_reached: false as const,
       ...results,
       lookupCount,
+      counters,
     };
   }
 );
@@ -273,6 +291,17 @@ function Home() {
   const [limitReached, setLimitReached] = useState(false);
   const [lookupCount, setLookupCount] = useState(getInitialLookupCount);
   const [isPro, setIsPro] = useState(getInitialIsPro);
+  const [counters, setCounters] = useState<Counters>({ pageViews: 0, searches: 0 });
+  const countersLoaded = useRef(false);
+
+  // Fetch initial counters on mount
+  useEffect(() => {
+    if (countersLoaded.current) return;
+    countersLoaded.current = true;
+    getCountersFn()
+      .then((c) => setCounters(c))
+      .catch(() => {});
+  }, []);
 
   // Handle ?pro=1 URL param to activate Pro
   useEffect(() => {
@@ -312,11 +341,13 @@ function Home() {
       if (data.limit_reached) {
         setLimitReached(true);
         setLookupCount(data.lookupCount);
+        setCounters(data.counters);
         return;
       }
 
       setResults(data);
       setLookupCount(data.lookupCount);
+      setCounters(data.counters);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Something went wrong. Please try again."
@@ -688,6 +719,9 @@ function Home() {
         <div className="mx-auto max-w-5xl px-4 sm:px-6">
           <p>
             Steal This Business &mdash; Find proven businesses missing in your city.
+          </p>
+          <p className="mt-1">
+            {counters.pageViews.toLocaleString()} views · {counters.searches.toLocaleString()} searches
           </p>
           <p className="mt-1">
             Built with{" "}
