@@ -8,7 +8,7 @@ import { useState, useEffect } from "react";
 const FREE_LOOKUP_LIMIT = 3;
 const LOOKUPS_COOKIE = "stb_lookups";
 const PRO_COOKIE = "stb_pro";
-const PAYMENT_LINK = "PAYMENT_LINK_PLACEHOLDER";
+const PAYMENT_LINK = "https://buy.stripe.com/9B6dR99Bv8b0dhu1vW8bS00";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
