@@ -1,6 +1,14 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
-import { useState } from "react";
+import { getCookie, setCookie } from "@tanstack/react-start/server";
+import { useState, useEffect } from "react";
+
+// ── Constants ────────────────────────────────────────────────────────────────
+
+const FREE_LOOKUP_LIMIT = 3;
+const LOOKUPS_COOKIE = "stb_lookups";
+const PRO_COOKIE = "stb_pro";
+const PAYMENT_LINK = "PAYMENT_LINK_PLACEHOLDER";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -17,6 +25,18 @@ interface SearchResults {
   gaps: BusinessGap[];
 }
 
+interface LimitReachedResponse {
+  limit_reached: true;
+  lookupCount: number;
+}
+
+interface SuccessResponse extends SearchResults {
+  limit_reached: false;
+  lookupCount: number;
+}
+
+type SearchResponse = SuccessResponse | LimitReachedResponse;
+
 // ── Server function ────────────────────────────────────────────────────────
 
 const searchBusinessGaps = createServerFn({ method: "POST" }).handler(
@@ -26,12 +46,45 @@ const searchBusinessGaps = createServerFn({ method: "POST" }).handler(
       throw new Error("Please enter a city name.");
     }
 
-    // Graceful fallback when no API key is configured
-    if (!process.env.OPENAI_API_KEY) {
-      return getPlaceholderResults(city);
+    // ── Rate limiting ──────────────────────────────────────────────────
+    const isPro = getCookie(PRO_COOKIE) === "1";
+    const rawLookups = getCookie(LOOKUPS_COOKIE);
+    let lookupCount = rawLookups ? parseInt(rawLookups, 10) : 0;
+    if (Number.isNaN(lookupCount) || lookupCount < 0) lookupCount = 0;
+
+    if (!isPro && lookupCount >= FREE_LOOKUP_LIMIT) {
+      return {
+        limit_reached: true as const,
+        lookupCount,
+      };
     }
 
-    const prompt = `You are a business intelligence analyst helping entrepreneurs find untapped market opportunities.
+    // Increment count for free users
+    if (!isPro) {
+      lookupCount += 1;
+      setCookie(LOOKUPS_COOKIE, String(lookupCount), {
+        path: "/",
+        maxAge: 365 * 24 * 60 * 60,
+        sameSite: "lax",
+      });
+    }
+
+    // ── Build results ─────────────────────────────────────────────────
+    // Graceful fallback when no API key is configured
+    const results: SearchResults = !process.env.OPENAI_API_KEY
+      ? getPlaceholderResults(city)
+      : await fetchRealResults(city);
+
+    return {
+      limit_reached: false as const,
+      ...results,
+      lookupCount,
+    };
+  }
+);
+
+async function fetchRealResults(city: string): Promise<SearchResults> {
+  const prompt = `You are a business intelligence analyst helping entrepreneurs find untapped market opportunities.
 
 Given a target city, your job is to:
 1. Identify 3-5 comparable cities (similar size, demographics, economy, culture)
@@ -63,60 +116,51 @@ Hard requirements:
 - Prioritize interesting, indie/entrepreneurial businesses over massive chains.
 - Do NOT include businesses that are clearly already in ${city}.`;
 
-    try {
-      const response = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model: "gpt-4o",
-          messages: [
-            { role: "system", content: "You are a business intelligence analyst. You return only valid JSON — no commentary, no markdown fences." },
-            { role: "user", content: prompt },
-          ],
-          response_format: { type: "json_object" },
-          temperature: 0.7,
-          max_tokens: 3000,
-        }),
-      });
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: "gpt-4o",
+      messages: [
+        { role: "system", content: "You are a business intelligence analyst. You return only valid JSON — no commentary, no markdown fences." },
+        { role: "user", content: prompt },
+      ],
+      response_format: { type: "json_object" },
+      temperature: 0.7,
+      max_tokens: 3000,
+    }),
+  });
 
-      if (!response.ok) {
-        const errText = await response.text();
-        console.error("OpenAI API error:", response.status, errText);
-        throw new Error(
-          response.status === 401
-            ? "API key is invalid. Please check configuration."
-            : response.status === 429
-              ? "Too many requests. Please try again in a moment."
-              : "Failed to analyze business gaps. Please try again."
-        );
-      }
-
-      const json = (await response.json()) as {
-        choices: { message: { content: string } }[];
-      };
-      const content = json.choices?.[0]?.message?.content;
-      if (!content) {
-        throw new Error("No response from AI. Please try again.");
-      }
-
-      const parsed = JSON.parse(content) as SearchResults;
-      if (!parsed.targetCity || !Array.isArray(parsed.gaps)) {
-        throw new Error("Unexpected response format. Please try again.");
-      }
-
-      return parsed as SearchResults;
-    } catch (err) {
-      if (err instanceof SyntaxError) {
-        console.error("JSON parse error:", err);
-        throw new Error("Failed to parse results. Please try again.");
-      }
-      throw err;
-    }
+  if (!response.ok) {
+    const errText = await response.text();
+    console.error("OpenAI API error:", response.status, errText);
+    throw new Error(
+      response.status === 401
+        ? "API key is invalid. Please check configuration."
+        : response.status === 429
+          ? "Too many requests. Please try again in a moment."
+          : "Failed to analyze business gaps. Please try again."
+    );
   }
-);
+
+  const json = (await response.json()) as {
+    choices: { message: { content: string } }[];
+  };
+  const content = json.choices?.[0]?.message?.content;
+  if (!content) {
+    throw new Error("No response from AI. Please try again.");
+  }
+
+  const parsed = JSON.parse(content) as SearchResults;
+  if (!parsed.targetCity || !Array.isArray(parsed.gaps)) {
+    throw new Error("Unexpected response format. Please try again.");
+  }
+
+  return parsed;
+}
 
 // ── Placeholder results (used when no API key) ─────────────────────────────
 
@@ -178,6 +222,31 @@ function getPlaceholderResults(city: string): SearchResults {
   };
 }
 
+// ── Client-side cookie helpers ───────────────────────────────────────────────
+
+function getClientCookie(name: string): string | undefined {
+  if (typeof document === "undefined") return undefined;
+  const match = document.cookie.match(new RegExp(`(?:^|;)\\s*${name}=([^;]*)`));
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
+function setClientCookie(name: string, value: string, days: number = 365) {
+  if (typeof document === "undefined") return;
+  const expires = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toUTCString();
+  document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax`;
+}
+
+function getInitialLookupCount(): number {
+  const raw = getClientCookie(LOOKUPS_COOKIE);
+  if (!raw) return 0;
+  const n = parseInt(raw, 10);
+  return Number.isNaN(n) || n < 0 ? 0 : n;
+}
+
+function getInitialIsPro(): boolean {
+  return getClientCookie(PRO_COOKIE) === "1";
+}
+
 // ── Page component ─────────────────────────────────────────────────────────
 
 export const Route = createFileRoute("/")({
@@ -189,6 +258,32 @@ function Home() {
   const [results, setResults] = useState<SearchResults | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [limitReached, setLimitReached] = useState(false);
+  const [lookupCount, setLookupCount] = useState(getInitialLookupCount);
+  const [isPro, setIsPro] = useState(getInitialIsPro);
+
+  // Handle ?pro=1 URL param to activate Pro
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("pro") === "1" && !isPro) {
+        setClientCookie(PRO_COOKIE, "1");
+        setIsPro(true);
+        // Clean the URL
+        const url = new URL(window.location.href);
+        url.searchParams.delete("pro");
+        window.history.replaceState({}, "", url.toString());
+      }
+    }
+  }, [isPro]);
+
+  // Persist lookup count to cookie whenever it changes
+  useEffect(() => {
+    if (lookupCount > 0 && !isPro) {
+      setClientCookie(LOOKUPS_COOKIE, String(lookupCount));
+    }
+  }, [lookupCount, isPro]);
+
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = city.trim();
@@ -197,10 +292,19 @@ function Home() {
     setLoading(true);
     setError(null);
     setResults(null);
+    setLimitReached(false);
 
     try {
-      const data = await searchBusinessGaps({ data: { city: trimmed } });
+      const data = (await searchBusinessGaps({ data: { city: trimmed } })) as SearchResponse;
+
+      if (data.limit_reached) {
+        setLimitReached(true);
+        setLookupCount(data.lookupCount);
+        return;
+      }
+
       setResults(data);
+      setLookupCount(data.lookupCount);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Something went wrong. Please try again."
@@ -223,6 +327,8 @@ function Home() {
     }
   };
 
+  const usedLookups = Math.min(lookupCount, FREE_LOOKUP_LIMIT);
+
   return (
     <div className="flex min-h-dvh flex-col">
       {/* ── Header ──────────────────────────────────────────────── */}
@@ -232,9 +338,24 @@ function Home() {
             <span className="text-emerald-400">⬡</span>
             Steal This Business
           </a>
-          <span className="rounded-full bg-emerald-900 px-3 py-1 text-xs font-medium text-emerald-300">
-            MVP
-          </span>
+          <div className="flex items-center gap-3">
+            {/* Usage indicator */}
+            {!isPro && (
+              <span className="rounded-full bg-gray-800 px-3 py-1 text-xs font-medium text-gray-300">
+                {usedLookups}/{FREE_LOOKUP_LIMIT} free lookups used
+              </span>
+            )}
+            {isPro && (
+              <span className="rounded-full bg-emerald-900 px-3 py-1 text-xs font-medium text-emerald-300">
+                Pro
+              </span>
+            )}
+            {!isPro && (
+              <span className="rounded-full bg-emerald-900 px-3 py-1 text-xs font-medium text-emerald-300">
+                MVP
+              </span>
+            )}
+          </div>
         </div>
       </header>
 
@@ -367,6 +488,80 @@ function Home() {
             </div>
           )}
 
+          {/* Upgrade prompt (limit reached) */}
+          {limitReached && !loading && (
+            <div className="mx-auto max-w-lg">
+              <div className="rounded-2xl border-2 border-emerald-200 bg-gradient-to-b from-emerald-50 to-white p-8 text-center shadow-lg">
+                <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-emerald-100">
+                  <svg
+                    className="h-8 w-8 text-emerald-600"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={1.5}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"
+                    />
+                  </svg>
+                </div>
+
+                <h2 className="text-2xl font-bold text-gray-900">
+                  You&apos;ve used your {FREE_LOOKUP_LIMIT} free lookups
+                </h2>
+                <p className="mt-3 text-gray-600">
+                  Unlock unlimited city lookups, detailed reports, and weekly gap alerts.
+                </p>
+
+                <a
+                  href={PAYMENT_LINK}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-6 inline-flex items-center justify-center rounded-lg bg-emerald-500 px-8 py-3.5 text-base font-semibold text-white shadow-md transition-all hover:bg-emerald-600 hover:shadow-lg"
+                >
+                  <svg
+                    className="mr-2 h-5 w-5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"
+                    />
+                  </svg>
+                  Upgrade to Pro — $19/mo
+                </a>
+
+                <p className="mt-4 text-xs text-gray-400">
+                  After purchasing, add{" "}
+                  <code className="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-emerald-700">
+                    ?pro=1
+                  </code>{" "}
+                  to any page URL to activate Pro access.
+                </p>
+              </div>
+
+              {/* Back to search CTA */}
+              <div className="mt-8 text-center">
+                <button
+                  onClick={() => {
+                    setLimitReached(false);
+                    setCity("");
+                    window.scrollTo({ top: 0, behavior: "smooth" });
+                  }}
+                  className="text-sm font-medium text-gray-500 underline hover:text-gray-700"
+                >
+                  Back to search
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Results */}
           {results && !loading && (
             <div>
@@ -448,7 +643,7 @@ function Home() {
           )}
 
           {/* Empty state (before first search) */}
-          {!results && !loading && !error && (
+          {!results && !loading && !error && !limitReached && (
             <div className="py-16 text-center">
               <div className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-2xl bg-emerald-100">
                 <svg
