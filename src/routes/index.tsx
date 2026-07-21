@@ -70,10 +70,22 @@ const searchBusinessGaps = createServerFn({ method: "POST" }).handler(
     }
 
     // ── Build results ─────────────────────────────────────────────────
-    // Graceful fallback when no API key is configured
-    const results: SearchResults = !process.env.OPENAI_API_KEY
-      ? getPlaceholderResults(city)
-      : await fetchRealResults(city);
+    // Graceful fallback: use placeholder data when no API key, or when
+    // the API call fails (rate limits, server errors, network issues, etc.)
+    let results: SearchResults;
+    if (!process.env.OPENAI_API_KEY) {
+      results = getPlaceholderResults(city);
+    } else {
+      try {
+        results = await fetchRealResults(city);
+      } catch (err) {
+        console.error(
+          "OpenAI API call failed, falling back to placeholder data:",
+          err instanceof Error ? err.message : err,
+        );
+        results = getPlaceholderResults(city);
+      }
+    }
 
     return {
       limit_reached: false as const,
