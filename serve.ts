@@ -41,6 +41,23 @@ for (let attempt = 1; ; attempt++) {
       hostname: HOST,
       async fetch(req) {
         const { pathname } = new URL(req.url);
+
+        // ── API endpoint: return counter data as JSON ──────────────
+        if (pathname === "/api/counters") {
+          const countersFile = `${import.meta.dir}/.data/counters.json`;
+          try {
+            const raw = await Bun.file(countersFile).text();
+            return new Response(raw, {
+              headers: { "Content-Type": "application/json" },
+            });
+          } catch {
+            return new Response(
+              JSON.stringify({ pageViews: 0, searches: 0 }),
+              { headers: { "Content-Type": "application/json" } },
+            );
+          }
+        }
+
         if (pathname !== "/") {
           const file = Bun.file(CLIENT_DIR + pathname);
           if (await file.exists()) return new Response(file);
